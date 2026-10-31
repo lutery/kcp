@@ -17,7 +17,7 @@
 // 模拟网络
 LatencySimulator *vnet;
 
-// 模拟网络：模拟发送一个 udp包
+// 模拟网络：模拟发送一个 udp包 todo 后续看这里的作用
 int udp_output(const char *buf, int len, ikcpcb *kcp, void *user)
 {
 	union { int id; void *ptr; } parameter;
@@ -37,7 +37,7 @@ void test(int mode)
 	ikcpcb *kcp1 = ikcp_create(0x11223344, (void*)0);
 	ikcpcb *kcp2 = ikcp_create(0x11223344, (void*)1);
 
-	// 设置kcp的下层输出，这里为 udp_output，模拟udp网络输出函数
+	// 设置kcp的下层输出，这里为 udp_output，模拟udp网络输出函数 
 	kcp1->output = udp_output;
 	kcp2->output = udp_output;
 
@@ -79,7 +79,8 @@ void test(int mode)
 
 	char buffer[2000];
 	int hr;
-
+	
+	// todo 这个的作用
 	IUINT32 ts1 = iclock();
 
 	while (1) {

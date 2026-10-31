@@ -27,30 +27,32 @@ static inline void itimeofday(long *sec, long *usec)
 {
 	#if defined(__unix)
 	struct timeval time;
-	gettimeofday(&time, NULL);
-	if (sec) *sec = time.tv_sec;
-	if (usec) *usec = time.tv_usec;
+	gettimeofday(&time, NULL); // 模仿 POSIX 的 gettimeofday
+	if (sec) *sec = time.tv_sec; // / 1970-1-1 至今过了多少秒
+	if (usec) *usec = time.tv_usec; // // 再加多少微秒（0 ~ 999999）。这里相当于sec时整数部分，usec时小数部分，返回精确到微秒级别的经过多少时间
 	#else
+	// 这里用 QPC（Query Performance Counter） 实现，这是 Windows 上精度最高的计时方式。它的原理是：硬件维护一个高速计数器，每秒走 freq 个“刻度”
+	// 但 QPC 有个坑：它的起点不是 1970 年（通常是开机时刻），所以 qpc / freq 得到的秒数是“自开机以来多少秒”，不是 Unix 时间戳
 	static long mode = 0, addsec = 0;
 	BOOL retval;
 	static IINT64 freq = 1;
 	IINT64 qpc;
 	if (mode == 0) {
-		retval = QueryPerformanceFrequency((LARGE_INTEGER*)&freq);
-		freq = (freq == 0)? 1 : freq;
-		retval = QueryPerformanceCounter((LARGE_INTEGER*)&qpc);
-		addsec = (long)time(NULL);
-		addsec = addsec - (long)((qpc / freq) & 0x7fffffff);
-		mode = 1;
+		retval = QueryPerformanceFrequency((LARGE_INTEGER*)&freq); // 问“计数器每秒走多少刻度”
+		freq = (freq == 0)? 1 : freq; // 防止除零
+		retval = QueryPerformanceCounter((LARGE_INTEGER*)&qpc); // 问“计数器现在走到多少刻度了”。
+		addsec = (long)time(NULL); // // 墙上时钟（真正的 Unix 秒数） 
+		addsec = addsec - (long)((qpc / freq) & 0x7fffffff); // addsec 的含义：“Unix 纪元到开机”隔了多少秒。它用 time(NULL)（低精度的真实墙钟，秒级）减去“开机至今的秒数”算出来
+		mode = 1;  // 标记：校准完成，不再进来
 	}
 	retval = QueryPerformanceCounter((LARGE_INTEGER*)&qpc);
 	retval = retval * 2;
-	if (sec) *sec = (long)(qpc / freq) + addsec;
-	if (usec) *usec = (long)((qpc % freq) * 1000000 / freq);
+	if (sec) *sec = (long)(qpc / freq) + addsec;  // 开机至今秒数 + 校准偏移 = Unix 秒数
+	if (usec) *usec = (long)((qpc % freq) * 1000000 / freq);  // 不足 1 秒的刻度换算成微秒 (qpc % freq) / freq * 1000000 
 	#endif
 }
 
-/* get clock in millisecond 64 */
+/* get clock in millisecond 64 折算成“自 1970 年以来的总毫秒数” */
 static inline IINT64 iclock64(void)
 {
 	long s, u;
@@ -60,6 +62,9 @@ static inline IINT64 iclock64(void)
 	return value;
 }
 
+/**
+ * 截成 32 位，和 KCP 的“时间世界观”对齐
+ */
 static inline IUINT32 iclock()
 {
 	return (IUINT32)(iclock64() & 0xfffffffful);
@@ -156,11 +161,11 @@ public:
 	// rttmax：rtt最大值，默认 125
 	LatencySimulator(int lostrate = 10, int rttmin = 60, int rttmax = 125, int nmax = 1000): 
 		r12(100), r21(100) {
-		current = iclock();		
+		current = iclock();		 // 这里应该只是获取当前时刻
 		this->lostrate = lostrate / 2;	// 上面数据是往返丢包率，单程除以2
 		this->rttmin = rttmin / 2;
 		this->rttmax = rttmax / 2;
-		this->nmax = nmax;
+		this->nmax = nmax; // todo 作用
 		tx1 = tx2 = 0;
 	}
 

@@ -37,7 +37,7 @@ const IUINT32 IKCP_WND_RCV = 128;       // must >= max fragment size
 const IUINT32 IKCP_MTU_DEF = 1400;
 const IUINT32 IKCP_ACK_FAST	= 3;
 const IUINT32 IKCP_INTERVAL	= 100;
-const IUINT32 IKCP_OVERHEAD = 24;
+const IUINT32 IKCP_OVERHEAD = 24; // 是每个 KCP 分片“头部”的固定大小（纯协议开销）
 const IUINT32 IKCP_DEADLINK = 20;
 const IUINT32 IKCP_THRESH_INIT = 2;
 const IUINT32 IKCP_THRESH_MIN = 2;
@@ -182,11 +182,15 @@ static void ikcp_segment_delete(ikcpcb *kcp, IKCPSEG *seg)
 }
 
 // write log
+// mask：这条日志属于哪一类（如 IKCP_LOG_IN_ACK）
+// fmt, ...：和 printf 一样的格式串 + 可变参数。
 void ikcp_log(ikcpcb *kcp, int mask, const char *fmt, ...)
 {
-	char buffer[1024];
+	char buffer[1024]; // 构建缓冲区，接收可变参数，并将可变参数重的格式化提前渲染好
 	va_list argptr;
+	// 类别没被用户开启（按位与为 0），或用户根本没注册回调，立即返回——连参数都不碰。这行是整个机制的“零成本开关”。
 	if ((mask & kcp->logmask) == 0 || kcp->writelog == 0) return;
+	// C 语言可变参数的标准三步曲
 	va_start(argptr, fmt);
 	vsprintf(buffer, fmt, argptr);
 	va_end(argptr);
@@ -203,12 +207,14 @@ static int ikcp_canlog(const ikcpcb *kcp, int mask)
 // output segment
 static int ikcp_output(ikcpcb *kcp, const void *data, int size)
 {
+	// 杜绝缓冲区为空
 	assert(kcp);
 	assert(kcp->output);
 	if (ikcp_canlog(kcp, IKCP_LOG_OUTPUT)) {
 		ikcp_log(kcp, IKCP_LOG_OUTPUT, "[RO] %ld bytes", (long)size);
 	}
 	if (size == 0) return 0;
+	// 将数据通过回调函数output发送出去
 	return kcp->output((const char*)data, size, kcp, kcp->user);
 }
 
@@ -231,8 +237,13 @@ void ikcp_qprint(const char *name, const struct IQUEUEHEAD *head)
 //---------------------------------------------------------------------
 // create a new kcpcb
 //---------------------------------------------------------------------
+/**
+ * 第一个参数 conv是会话编号，同一个会话需要相同
+	user参数，用来传递标识，区分端
+ */
 ikcpcb* ikcp_create(IUINT32 conv, void *user)
 {
+	// todo 以下每个参数的作用
 	ikcpcb *kcp = (ikcpcb*)ikcp_malloc(sizeof(struct IKCPCB));
 	if (kcp == NULL) return NULL;
 	kcp->conv = conv;
@@ -701,10 +712,13 @@ static void ikcp_ack_push(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 	kcp->ackcount++;
 }
 
+/**
+ * ikcp_ack_get 是对“待发 ACK 列表”的读取接口：把第 p 条记录的两个字段——包序号 sn 和时间戳 ts——取出来。它和 ikcp_ack_push（写入）配对，一个在收到数据时存，一个在 flush 时取
+ */
 static void ikcp_ack_get(const ikcpcb *kcp, int p, IUINT32 *sn, IUINT32 *ts)
 {
-	if (sn) sn[0] = kcp->acklist[p * 2 + 0];
-	if (ts) ts[0] = kcp->acklist[p * 2 + 1];
+	if (sn) sn[0] = kcp->acklist[p * 2 + 0]; // 取第 p 条的 sn
+	if (ts) ts[0] = kcp->acklist[p * 2 + 1]; // 取第 p 条的 ts
 }
 
 
@@ -959,6 +973,9 @@ static char *ikcp_encode_seg(char *ptr, const IKCPSEG *seg)
 	return ptr;
 }
 
+/**
+ * 用来判断接收窗口还能有多少剩余位置
+ */
 static int ikcp_wnd_unused(const ikcpcb *kcp)
 {
 	if (kcp->nrcv_que < kcp->rcv_wnd) {
@@ -970,12 +987,15 @@ static int ikcp_wnd_unused(const ikcpcb *kcp)
 
 //---------------------------------------------------------------------
 // ikcp_flush
+// ① 发累积的 ACK  →  ② 处理零窗口探测  →  ③ 发探测/告知包
+// →  ④ 算发送窗口  →  ⑤ snd_queue 搬进 snd_buf  →  ⑥ 发送/重传数据
+// →  ⑦ 根据结果调整拥塞窗口
 //---------------------------------------------------------------------
 void ikcp_flush(ikcpcb *kcp)
 {
 	IUINT32 current = kcp->current;
 	char *buffer = kcp->buffer;
-	char *ptr = buffer;
+	char *ptr = buffer; // 写入游标：已用到哪了
 	int count, size, i;
 	IUINT32 resent, cwnd;
 	IUINT32 rtomin;
@@ -983,18 +1003,23 @@ void ikcp_flush(ikcpcb *kcp)
 	IUINT32 eff_cwnd, cur_inflight;
 	IINT32 pacing_budget = -1;
 	struct IQUEUEHEAD *p;
-	int change = 0;
-	int lost = 0;
-	IKCPSEG seg;
+	int change = 0; // 本轮发生快速重传的次数（⑦用）
+	int lost = 0; // 本轮是否发生超时重传（⑦用）
+	IKCPSEG seg; // 栈上的"包头模板"（后面讲） todo
 
 	// 'ikcp_update' hasn't been called yet. 
+	// 如果不是通过 ikcp_update 调用 则直接返回，不执行
+	// 主要是如果不通过 ikcp_update 调用，那么就会kcp内部的时间就会乱
 	if (kcp->updated == 0) return;
 
+	// 拥塞控制on_tick 让 CC 算法每轮心跳先更新自己的状态
 	if (kcp->ccops && kcp->ccops->on_tick) {
 		kcp->ccops->on_tick(kcp);
 	}
 
 	if (kcp->ccops && kcp->ccops->pacing_rate) {
+		// pacing_rate 返回“本周期最多发多少字节”，存进 pacing_budget，后面⑥发数据时逐包扣减，超预算就停
+		//防止拥塞窗口放开后瞬间突发一整窗。没装 CC 时 pacing_budget = -1 表示“无限制”。
 		pacing_budget = (IINT32)kcp->ccops->pacing_rate(kcp);
 	}
 
@@ -1003,21 +1028,24 @@ void ikcp_flush(ikcpcb *kcp)
 	seg.conv = kcp->conv;
 	seg.cmd = IKCP_CMD_ACK;
 	seg.frg = 0;
-	seg.wnd = ikcp_wnd_unused(kcp);
-	seg.una = kcp->rcv_nxt;
+	seg.wnd = ikcp_wnd_unused(kcp); // 我的接收窗口还剩多少空位
+	seg.una = kcp->rcv_nxt; // 我已连续收到第几个包累积确认——“小于这个序号的包我全收齐了”。它也捎带在每个包上。哪怕单个 ACK 全丢了，只要后续任何一个包到达，对方就能靠 una 把已确认的分片全部清掉。这是对 ACK 丢失的冗余保险。
 	seg.len = 0;
 	seg.sn = 0;
 	seg.ts = 0;
 
 	// flush acknowledges
+	// 将待发送的ack确认包全部发出去
 	count = kcp->ackcount;
 	for (i = 0; i < count; i++) {
-		size = (int)(ptr - buffer);
+		size = (int)(ptr - buffer); // 计算总共处理了多少字节数
 		if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) {
-			ikcp_output(kcp, buffer, size);
-			ptr = buffer;
+			ikcp_output(kcp, buffer, size); // 把攒满的一批交给下层（UDP）
+			ptr = buffer; // 游标归零，重新攒
 		}
+		// 这里是获取待发送包的序列号和时间
 		ikcp_ack_get(kcp, i, &seg.sn, &seg.ts);
+		// ikcp_encode_seg 是 KCP 的序列化函数：把一个分片结构体 IKCPSEG 的 8 个头部字段，按协议规定的固定顺序和宽度写进字节缓冲区（即 24 字节的 KCP 头），并返回写完后的新位置
 		ptr = ikcp_encode_seg(ptr, &seg);
 	}
 
@@ -1233,31 +1261,61 @@ void ikcp_flush(ikcpcb *kcp)
 //---------------------------------------------------------------------
 // update state (call it repeatedly, every 10ms-100ms), or you can ask
 // ikcp_check when to call it again (if no ikcp_input/_send calls occur).
-// 'current' - current timestamp in milliseconds.
+// 'current' - current timestamp in milliseconds. ikcp.c 协议内部禁止任何系统调用，不能自己开定时器、不能自己看时钟。所以时间必须由外部喂进来——调用方每隔一段时间（注释建议 10ms~100ms）调用
+// 拿到“现在几点”之后，替 KCP 完成“定时器”该做的工作。你甚至可以把它理解成：KCP 把操作系统定时器的活儿外包给了调用者，ikcp_update 是交接窗口
 //---------------------------------------------------------------------
 void ikcp_update(ikcpcb *kcp, IUINT32 current)
 {
 	IINT32 slap;
 
-	kcp->current = current;
+	kcp->current = current; // 记录当前时间
 
 	if (kcp->updated == 0) {
-		kcp->updated = 1;
+		// 首次调用时把 ts_flush（“下次该 flush 的时刻”）设为现在。这样 slap 算出来是 0，第一次调用就会立即触发一次 flush——会话从第一刻起就是活跃的。
+		kcp->updated = 1; // 标志还有个配套检查在 ikcp_flush 开头（ikcp.c:996）：没被 update 过就拒绝 flush。两道保险，防止跳过 update 直接 flush 的错误用法。
 		kcp->ts_flush = kcp->current;
 	}
 
+	// 首次调用时把 ts_flush（“下次该 flush 的时刻”）设为现在。这样 slap 算出来是 0，第一次调用就会立即触发一次 flush——会话从第一刻起就是活跃的。
+	// slap = current - ts_flush，即当前时间比预定 flush 时刻晚了多少：
+
+	// 	slap >= 0：到点（或已经晚了），该干活；
+	// 	slap < 0：还没到点，还差 -slap 毫秒。
 	slap = _itimediff(kcp->current, kcp->ts_flush);
 
+	// 算“迟到了多久”
+	// 时钟跳变防护（±10 秒）
+	/*
+	如果当前时间和预定时刻的偏差超过 ±10 秒，说明发生了异常：进程被挂起（笔记本合盖、断点调试）、或者时钟本身跳了（回忆 test.h 的 iclock 基于 gettimeofday，是墙钟，NTP 校时能让它往回跳）。
+
+	这时不做任何“补课”，直接把基准重置为现在。为什么必须防护：
+
+	时钟往回跳 30 秒 → slap 是大负数 → 接下来 30 秒内永远 slap < 0 → flush 一次都不跑，协议“假死”；
+	时钟往前跳很多 → 状态混乱。
+	重置后 slap = 0，立刻恢复心跳。这是一个典型的防御式编程：调度器必须假设外部时间不可信。
+	*/
 	if (slap >= 10000 || slap < -10000) {
 		kcp->ts_flush = kcp->current;
 		slap = 0;
 	}
 
+	// 到点就 flush + 重新排程
 	if (slap >= 0) {
+		/*
+		排程语句一：ts_flush += interval（正常情况）
+		下一次 flush 时刻 = 原定时刻 + interval，而不是“现在 + interval”。这两者有微妙但重要的区别：
+
+		+= interval（固定节拍）：flush 时刻锚定在 1000, 1100, 1200… 这样均匀的格子上。就算某次实际执行晚了 8ms（比如 1108 才跑），下次仍然定在 1200。偶尔的抖动不会累积成系统性的漂移。
+		= current + interval（每次顺延）：每次执行晚了多久，下次就被推后多久，误差会不断累积，长期平均周期 > interval。
+		*/
 		kcp->ts_flush += kcp->interval;
 		if (_itimediff(kcp->current, kcp->ts_flush) >= 0) {
+			/*
+			如果 += interval 之后发现 ts_flush 还是 ≤ 现在（说明我们已经落后了不止一个周期——比如进程卡了 300ms 而 interval 只有 10ms），继续追旧格子没有意义（追也追不上，还会造成连环立即 flush）。这时干脆放弃旧日程，从现在重新开始。
+			*/
 			kcp->ts_flush = kcp->current + kcp->interval;
 		}
+		// update 只是闹钟，flush 才是起床后的事：发累积的 ACK、发窗口探测包、按拥塞窗口把 snd_queue 搬进 snd_buf、发送/重传数据分片、更新 ssthresh/cwnd。
 		ikcp_flush(kcp);
 	}
 }
@@ -1338,7 +1396,8 @@ int ikcp_interval(ikcpcb *kcp, int interval)
 int ikcp_nodelay(ikcpcb *kcp, int nodelay, int interval, int resend, int nc)
 {
 	if (nodelay >= 0) {
-		kcp->nodelay = nodelay;
+		kcp->nodelay = nodelay; // todo 这是什么
+		// todo 这是在做什么
 		if (nodelay) {
 			kcp->rx_minrto = IKCP_RTO_NDL;	
 		}	
@@ -1346,6 +1405,8 @@ int ikcp_nodelay(ikcpcb *kcp, int nodelay, int interval, int resend, int nc)
 			kcp->rx_minrto = IKCP_RTO_MIN;
 		}
 	}
+
+	// todo 后面看这里
 	if (interval >= 0) {
 		if (interval > 5000) interval = 5000;
 		else if (interval < 10) interval = 10;
@@ -1360,7 +1421,10 @@ int ikcp_nodelay(ikcpcb *kcp, int nodelay, int interval, int resend, int nc)
 	return 0;
 }
 
-
+/**
+ * 设置收发窗口的大小 todo 这里的大小指的是什么？
+ * 同时接收窗口无法无限制设置，最大只能是 IKCP_WND_RCV
+ */
 int ikcp_wndsize(ikcpcb *kcp, int sndwnd, int rcvwnd)
 {
 	if (kcp) {

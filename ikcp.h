@@ -320,14 +320,14 @@ struct IKCPOPS
 //---------------------------------------------------------------------
 struct IKCPCB
 {
-	IUINT32 conv, mtu, mss, state;
-	IUINT32 snd_una, snd_nxt, rcv_nxt;
+	IUINT32 conv, mtu, mss, state; // mtu（默认 1400）是一次交给下层 UDP 发送的最大字节数超标的后果很实在：UDP 数据报超过路径 MTU 时，IP 层会把它切片（fragmentation），而 IP 切片没有独立重传能力——任何一片丢了，整个数据报作废。在本来就是不可靠的 UDP 上主动制造“一损俱损”，是大忌。所以 KCP 自己把每批数据掐在 mtu 以内，用 24 字节头 + 分片序号 + 重传机制，在应用层实现“不会碎的可靠包”。
+	IUINT32 snd_una, snd_nxt, rcv_nxt; // rcv_nxt，连续接收包的数量
 	IUINT32 ts_recent, ts_lastack, ssthresh;
 	IINT32 rx_rttval, rx_srtt, rx_rto, rx_minrto;
-	IUINT32 snd_wnd, rcv_wnd, rmt_wnd, cwnd, probe;
-	IUINT32 current, interval, ts_flush, xmit;
+	IUINT32 snd_wnd, rcv_wnd, rmt_wnd, cwnd, probe; //snd_wnd 发送窗口大小，rcv_wnd 接收窗口大小
+	IUINT32 current, interval, ts_flush, xmit; // current 疑似当前时刻，用于判断每个包之间的时间顺序
 	IUINT32 nrcv_buf, nsnd_buf;
-	IUINT32 nrcv_que, nsnd_que;
+	IUINT32 nrcv_que, nsnd_que; // nrcv_que 接收队列，nsnd_que发送队列
 	IUINT32 nodelay, updated;
 	IUINT32 ts_probe, probe_wait;
 	IUINT32 dead_link, incr;
@@ -335,20 +335,25 @@ struct IKCPCB
 	struct IQUEUEHEAD rcv_queue;
 	struct IQUEUEHEAD snd_buf;
 	struct IQUEUEHEAD rcv_buf;
-	IUINT32 *acklist;
-	IUINT32 ackcount;
+	/*
+	下标:      0      1      2      3      4      5     ...
+	内容:   [ sn0 , ts0 , sn1 , ts1 , sn2 , ts2 , ... ]
+			└─第0条─┘   └─第1条─┘   └─第2条─┘
+	*/
+	IUINT32 *acklist; // 是一个一维的 IUINT32 数组，里面交错存放着一条条 (sn, ts) 记录：
+	IUINT32 ackcount; // 待发送的ack确认包的数量
 	IUINT32 ackblock;
 	IUINT32 ackedlen;
 	void *user;
-	char *buffer;
+	char *buffer; // 协议自己攒包用的大缓冲区
 	int fastresend;
 	int fastlimit;
 	int nocwnd, stream;
-	const struct IKCPOPS *ccops;
+	const struct IKCPOPS *ccops; // 拥塞控制方法，用来限制每次发送的字节数以及状态 todo 具体的实现
 	void *congest;
-	int logmask;
-	int (*output)(const char *buf, int len, struct IKCPCB *kcp, void *user);
-	void (*writelog)(const char *log, struct IKCPCB *kcp, void *user);
+	int logmask; // 日志开关标识，用来确认是否打印相关的日志
+	int (*output)(const char *buf, int len, struct IKCPCB *kcp, void *user); // 发送数据操作，为了保证跨平台，kcp内部不调用任何系统相关的方法，都是靠外部传入，这里是发送udp数据包的函数
+	void (*writelog)(const char *log, struct IKCPCB *kcp, void *user); // 写日志回调函数，为了保证跨平台，kcp内部不调用任何系统相关的方法，都是靠外部传入
 };
 
 
