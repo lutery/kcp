@@ -324,12 +324,12 @@ struct IKCPCB
 	IUINT32 snd_una, snd_nxt, rcv_nxt; // rcv_nxt，连续接收包的数量
 	IUINT32 ts_recent, ts_lastack, ssthresh;
 	IINT32 rx_rttval, rx_srtt, rx_rto, rx_minrto;
-	IUINT32 snd_wnd, rcv_wnd, rmt_wnd, cwnd, probe; //snd_wnd 发送窗口大小，rcv_wnd 接收窗口大小
+	IUINT32 snd_wnd, rcv_wnd, rmt_wnd, cwnd, probe; //snd_wnd 发送窗口大小，rcv_wnd 接收窗口大小, rmt_wnd 对方接收窗口余量
 	IUINT32 current, interval, ts_flush, xmit; // current 疑似当前时刻，用于判断每个包之间的时间顺序
 	IUINT32 nrcv_buf, nsnd_buf;
 	IUINT32 nrcv_que, nsnd_que; // nrcv_que 接收队列，nsnd_que发送队列
 	IUINT32 nodelay, updated;
-	IUINT32 ts_probe, probe_wait;
+	IUINT32 ts_probe, probe_wait; // ts_probe 下次探测的绝对时刻，probe_wait 下次探测的间隔（也是退避变量）
 	IUINT32 dead_link, incr;
 	struct IQUEUEHEAD snd_queue;
 	struct IQUEUEHEAD rcv_queue;

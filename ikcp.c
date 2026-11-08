@@ -958,7 +958,7 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 
 
 //---------------------------------------------------------------------
-// ikcp_encode_seg
+// ikcp_encode_seg 这里貌似就是将要发松的数据通过强制类型转换字节提取放到缓冲区
 //---------------------------------------------------------------------
 static char *ikcp_encode_seg(char *ptr, const IKCPSEG *seg)
 {
@@ -1052,29 +1052,41 @@ void ikcp_flush(ikcpcb *kcp)
 	kcp->ackcount = 0;
 
 	// probe window size (if remote window size equals zero)
-	if (kcp->rmt_wnd == 0) {
-		if (kcp->probe_wait == 0) {
-			kcp->probe_wait = IKCP_PROBE_INIT;
-			kcp->ts_probe = kcp->current + kcp->probe_wait;
+	// 零窗口探测定时器：它回答一个生死攸关的问题——当对方窗口满、我被迫停发之后，怎么知道什么时候能重新发？ 答案：定期发一个 24 字节的探测包（WASK）去问，而且越问间隔越长（指数退避）
+	// 对方发来的每一个包（不管 ACK/数据/探测）的头部都捎带它的接收窗口余量 wnd，收到时无条件更新：kcp->rmt_wnd = wnd
+	if (kcp->rmt_wnd == 0) { // 这就表示对方的接收窗口满了
+		if (kcp->probe_wait == 0) { // 0 表示“当前不在探测模式” 刚进入零窗口，启动探测模式
+			kcp->probe_wait = IKCP_PROBE_INIT; // 开始进入探测模式，将探测的时间间隔设置为7s
+			kcp->ts_probe = kcp->current + kcp->probe_wait; // 根据当前时刻设置下次探测的绝对时刻
+			// 只定闹钟，本轮不发 WASK（没置 ASK_SEND）。刚被限流就立刻去问毫无意义——给对方 5 秒喘息时间。
 		}	
 		else {
-			if (_itimediff(kcp->current, kcp->ts_probe) >= 0) {
+			// 当前时刻大雨探测设置的启动时刻
+			if (_itimediff(kcp->current, kcp->ts_probe) >= 0) { 
+				// 兜底，间隔时间不能低于 IKCP_PROBE_INIT
 				if (kcp->probe_wait < IKCP_PROBE_INIT) 
 					kcp->probe_wait = IKCP_PROBE_INIT;
-				kcp->probe_wait += kcp->probe_wait / 2;
-				if (kcp->probe_wait > IKCP_PROBE_LIMIT)
+				kcp->probe_wait += kcp->probe_wait / 2; // 间隔时间逐渐增加，对方窗口满了，说明它已经消化不动；问得越勤只会给它添乱。但完全不问又会死锁。于是“越问越懒”——这就是指数退避，和 TCP 的 persistent timer（×2 退避到约 5 分钟）思想相同，KCP 只是更温和（×1.5、上限 2 分钟）。
+				if (kcp->probe_wait > IKCP_PROBE_LIMIT) // 封顶探测间隔时长
 					kcp->probe_wait = IKCP_PROBE_LIMIT;
+				// 更新下次探测的时间
 				kcp->ts_probe = kcp->current + kcp->probe_wait;
-				kcp->probe |= IKCP_ASK_SEND;
+				kcp->probe |= IKCP_ASK_SEND; // 设置标志位，后面会根据这个标志位在本轮 flush 发一个 WASK
 			}
 		}
 	}	else {
+		// 如果收到的对方接收窗口不为0，说明对方可以接收
+		// 那么将探测模式关闭
+		// todo 具体在哪里发送探测包？
 		kcp->ts_probe = 0;
 		kcp->probe_wait = 0;
 	}
 
 	// flush window probing commands
+	// 检测是否有开启探测模式，并且已经到达探测时间
 	if (kcp->probe & IKCP_ASK_SEND) {
+		// 发送探测包
+		// todo 是不是所有要发松的包都房子啊 buffer中？没看到哪里有设置探测包的位置？
 		seg.cmd = IKCP_CMD_WASK;
 		size = (int)(ptr - buffer);
 		if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) {
