@@ -1086,55 +1086,66 @@ void ikcp_flush(ikcpcb *kcp)
 	// 检测是否有开启探测模式，并且已经到达探测时间
 	if (kcp->probe & IKCP_ASK_SEND) {
 		// 发送探测包
-		// todo 是不是所有要发松的包都房子啊 buffer中？没看到哪里有设置探测包的位置？
+		// 是不是所有要发送的包在 buffer中？
+		// 是的，flush 发出去的一切都必须先序列化进 kcp->buffer，没有任何例外。 发送路径只有一条：
 		seg.cmd = IKCP_CMD_WASK;
 		size = (int)(ptr - buffer);
 		if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) {
 			ikcp_output(kcp, buffer, size);
 			ptr = buffer;
 		}
+		// 这里就是将探测包放到buffer中
+		// 探测包没有数据体，ikcp_encode_seg 写下的 24 字节头就是完整的包——写完它，这个 WINS/WASK 包就算“发出去了”（进了 buffer，等着批量冲刷）
 		ptr = ikcp_encode_seg(ptr, &seg);
 	}
 
 	// flush window probing commands
-	if (kcp->probe & IKCP_ASK_TELL) {
-		seg.cmd = IKCP_CMD_WINS;
-		size = (int)(ptr - buffer);
-		if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) {
-			ikcp_output(kcp, buffer, size);
-			ptr = buffer;
+	if (kcp->probe & IKCP_ASK_TELL) { // 要求"告知窗口"大小，才发
+		seg.cmd = IKCP_CMD_WINS; // // ① 模板换脸：ACK → WINS，其余字段不动，对于wnd字段的信息，本身就维护在消息的头部中，所以没必要单独的维护设置，直接将现有的数据包发出去即可
+		size = (int)(ptr - buffer); // // ② 当前批次已攒多少字节
+		if (size + (int)IKCP_OVERHEAD > (int)kcp->mtu) { // ③ 再塞 24 字节头会超 MTU？
+			ikcp_output(kcp, buffer, size); //  会 → 先把这一批发出去
+			ptr = buffer; //    游标归零
 		}
-		ptr = ikcp_encode_seg(ptr, &seg);
+		ptr = ikcp_encode_seg(ptr, &seg); // ④ 把 24 字节 WINS 头追加进 buffer
 	}
 
-	kcp->probe = 0;
+	kcp->probe = 0; // 将标识置零 
 
 	// calculate window size
-	cwnd = _imin_(kcp->snd_wnd, kcp->rmt_wnd);
+	cwnd = _imin_(kcp->snd_wnd, kcp->rmt_wnd); // 第一道：流控上限
+	// 如果用户配置了自定义的拥塞控制算法或者nocwnd == 0：没有外挂 CC 的前提下，内置拥塞控制没被关掉
+	// 那就将内部更新的拥塞控制的窗口大小和流动上限做比较谁更小就用谁
 	if (kcp->ccops != NULL || kcp->nocwnd == 0) cwnd = _imin_(kcp->cwnd, cwnd);
 
 	// move data from snd_queue to snd_buf
-	while (_itimediff(kcp->snd_nxt, kcp->snd_una + cwnd) < 0) {
+	// 发给它序号、装上重传定时器，从此纳入协议的发送管理。它是“应用数据 → 协议在途数据”的分界线
+	// old_string 又出现了乱拼（已知的生成层风险），且 new_string 里混入了占位符——幸好没写入。改用小步多次追加（与 writing-cjk-longdocs 经验一致）
+	while (_itimediff(kcp->snd_nxt, kcp->snd_una + cwnd) < 0) { // 如果还没达到拥塞窗口的大小限制，则继续增加要发送的数据
 		IKCPSEG *newseg;
-		if (iqueue_is_empty(&kcp->snd_queue)) break;
+		if (iqueue_is_empty(&kcp->snd_queue)) break; // 如果没有待发送数据，则跳出循环
 
+		// 从 kcp->snd_queue.next，将其转换为 IKCPSEG，从中取出 node
+		// 取队列头部
 		newseg = iqueue_entry(kcp->snd_queue.next, IKCPSEG, node);
 
-		iqueue_del(&newseg->node);
-		iqueue_add_tail(&newseg->node, &kcp->snd_buf);
+		iqueue_del(&newseg->node); // 使用链表的删除数据的方式将取出的数据从队列中删除
+		iqueue_add_tail(&newseg->node, &kcp->snd_buf); // 添加都发送缓冲区的队尾
+		// 更新两个缓冲区的成员数量
 		kcp->nsnd_que--;
 		kcp->nsnd_buf++;
-
+		
+		// 更新下发送的头部信息，此时已经添加到了 snd_buf，通过指针直接修改
 		newseg->conv = kcp->conv;
-		newseg->cmd = IKCP_CMD_PUSH;
-		newseg->wnd = seg.wnd;
-		newseg->ts = current;
-		newseg->sn = kcp->snd_nxt++;
+		newseg->cmd = IKCP_CMD_PUSH; // 数据分片 类型
+		newseg->wnd = seg.wnd; // 从模板/现场捎带	流控信息 + 累积确认，每个包必带
+		newseg->ts = current; // 发送时刻	对方 ACK 回传它 → 我方算 RTT
+		newseg->sn = kcp->snd_nxt++; // 此处才分配序号	后自增：先用旧值再推进；序号按提升顺序严格递增
 		newseg->una = kcp->rcv_nxt;
-		newseg->resendts = current;
-		newseg->rto = kcp->rx_rto;
-		newseg->fastack = 0;
-		newseg->xmit = 0;
+		newseg->resendts = current; // “立即到期”	配合⑥：首次发送走 xmit==0 分支，不需要等定时
+		newseg->rto = kcp->rx_rto; // 当前 RTO 估计	首发时⑥还会再刷一次
+		newseg->fastack = 0; // 被跳过次数 0	快速重传的计数器清零
+		newseg->xmit = 0; // 发送次数 0	⑥据此识别“这是首发”
 	}
 
 	// check on_app_limited
