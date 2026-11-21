@@ -1149,13 +1149,15 @@ void ikcp_flush(ikcpcb *kcp)
 	}
 
 	// check on_app_limited
-	if (kcp->ccops && kcp->ccops->on_app_limited) {
+	// 当出现“应用受限（app-limited）”状态时，通知外挂的 CC 算法。所谓应用受限，一句话：网络明明还能装得下更多数据，但应用没有数据可发了——瓶颈在应用，不在网络。
+	if (kcp->ccops && kcp->ccops->on_app_limited) { // 外部有算法在监听
 		if (iqueue_is_empty(&kcp->snd_queue)) {
+			// 从发送窗口、对方的接收窗口、待发送缓冲区大小，三者最小值作为一个有效窗口值
 			eff_cwnd = _imin_(kcp->snd_wnd, kcp->rmt_wnd);
 			eff_cwnd = _imin_(kcp->cwnd, eff_cwnd);
 			cur_inflight = kcp->nsnd_buf;
-			if (cur_inflight < eff_cwnd) {
-				kcp->ccops->on_app_limited(kcp, cur_inflight);
+			if (cur_inflight < eff_cwnd) { // 这个就说明发送缓冲区的数据量不足以填满整个发送窗口，处于 能发而不发，因为应用没供给。这正是 app-limited 的定义
+				kcp->ccops->on_app_limited(kcp, cur_inflight); 
 			}
 		}
 	}
@@ -1166,49 +1168,55 @@ void ikcp_flush(ikcpcb *kcp)
 
 	// flush data segments
 	for (p = kcp->snd_buf.next; p != &kcp->snd_buf; p = p->next) {
+		// 传入发送缓冲区的地址头，发送缓冲区实际的数据类型，获取数据类型的成员
+		// 从缓冲区切出IKCPSEG，然后让指针移动到下一个地址
 		IKCPSEG *segment = iqueue_entry(p, IKCPSEG, node);
-		int needsend = 0;
-		if (segment->xmit == 0) {
+		int needsend = 0; // 表示该包是否需要发送
+		if (segment->xmit == 0) { // 表示该数据包之前没有发送过
 			needsend = 1;
-			segment->xmit++;
-			segment->rto = kcp->rx_rto;
-			segment->resendts = current + segment->rto + rtomin;
+			segment->xmit++; // todo 在哪里判断使用？
+			segment->rto = kcp->rx_rto; // 用最新的 RTO 估计刷新
+			segment->resendts = current + segment->rto + rtomin; // 排重传定时，这个标识就是该包下一次重传的时间
 		}
-		else if (_itimediff(current, segment->resendts) >= 0) {
+		else if (_itimediff(current, segment->resendts) >= 0) { // 进入 发过，重传定时器到点了
 			needsend = 1;
-			segment->xmit++;
+			segment->xmit++; // 发送的次数更新
 			kcp->xmit++;
-			if (kcp->nodelay == 0) {
-				segment->rto += _imax_(segment->rto, (IUINT32)kcp->rx_rto);
+			if (kcp->nodelay == 0) { // 启用延迟
+				segment->rto += _imax_(segment->rto, (IUINT32)kcp->rx_rto); // 选取最大的延迟时间作为最新的重传时间，因为多次重传采用时间翻倍的策略
 			}	else {
+				// 如果不启用延迟，逐渐降低延迟时间或不改变延迟i时间
 				IINT32 step = (kcp->nodelay < 2)? 
 					((IINT32)(segment->rto)) : kcp->rx_rto;
 				segment->rto += step / 2;
 			}
-			segment->resendts = current + segment->rto;
-			lost = 1;
+			segment->resendts = current + segment->rto; // 更新最新的重传时间
+			lost = 1; // 发生了重传，标识，准备重罚
 		}
-		else if (segment->fastack >= resent) {
+		else if (segment->fastack >= resent) { // 被后续 ACK“跳过”太多次
 			if ((int)segment->xmit <= kcp->fastlimit || 
-				kcp->fastlimit <= 0) {
-				needsend = 1;
-				segment->xmit++;
-				segment->fastack = 0;
-				segment->resendts = current + segment->rto;
-				change++;
+				kcp->fastlimit <= 0) { // 重传次数未超过上限
+				needsend = 1; // 需要重传
+				segment->xmit++; // 更新发送的次数
+				segment->fastack = 0; // 跳过清零，重新激素和
+				segment->resendts = current + segment->rto; // 设置下次重传的时间
+				change++; // 快速重传，轻罚
 			}
 		}
 
-		if (needsend) {
+		if (needsend) { // 如果需要重传，则进行重传
 			int need;
 			segment->ts = current;
 			segment->wnd = seg.wnd;
 			segment->una = kcp->rcv_nxt;
-
+			
+			// pacing 预算不足 → 整轮发送到此为止
+			// 条件的本意不是“预算 ≤ 0 才停”，而是“剩余预算买不起下一个分片了”。关键在 pacing_budget < segment->len 这半句——只要剩余额度不足以支付下一个分片的完整长度，就得停，哪怕账上还剩着钱
 			if (pacing_budget >= 0 && pacing_budget < (IINT32)segment->len) {
 				break;
 			}
-
+			
+			// 通过回调，(5) 通知 CC"这个包发出去了"
 			if (kcp->ccops && kcp->ccops->on_pkt_sent) {
 				kcp->ccops->on_pkt_sent(kcp, segment->sn, current,
 						segment->len, kcp->nsnd_buf, segment->xmit);
@@ -1216,7 +1224,8 @@ void ikcp_flush(ikcpcb *kcp)
 
 			size = (int)(ptr - buffer);
 			need = IKCP_OVERHEAD + segment->len;
-
+			
+			// 攒批发送：老规矩，24字节头 + len 数据，装不下先冲一批
 			if (size + need > (int)kcp->mtu) {
 				ikcp_output(kcp, buffer, size);
 				ptr = buffer;
@@ -1226,13 +1235,15 @@ void ikcp_flush(ikcpcb *kcp)
 
 			if (segment->len > 0) {
 				memcpy(ptr, segment->data, segment->len);
-				ptr += segment->len;
+				ptr += segment->len; // 将指针头移动到下一个空位地址
 			}
-
+			
+			// 扣减发送预算
 			if (pacing_budget >= 0) {
 				pacing_budget -= (IINT32)segment->len;
 			}
 
+			// todo 死链判定一个分片发了 dead_link（默认 20）次还没确认 → state = -1。它不停止任何发送，只是立一块墓碑——应用层该定期检查 kcp->state，发现 -1 就该放弃这条会话了。
 			if (segment->xmit >= kcp->dead_link) {
 				kcp->state = (IUINT32)-1;
 			}
