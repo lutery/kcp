@@ -493,17 +493,22 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 	if (len < 0) return -1;
 
 	// append to previous segment in streaming mode (if possible)
+	// 如果队列末尾有一个还没发出去、且没装满的分片，就把新数据追加进去，而不是另起一个新分片。每少一个分片，就少付一个 24 字节的头。
 	if (kcp->stream != 0) {
 		if (!iqueue_is_empty(&kcp->snd_queue)) {
+			// 取 snd_queue 的队尾，也就是最近放进去的分片。流模式下，队列里除了队尾，其余分片都是装满 mss 的，所以只有队尾可能有空位
 			IKCPSEG *old = iqueue_entry(kcp->snd_queue.prev, IKCPSEG, node);
-			if (old->len < kcp->mss) {
+			if (old->len < kcp->mss) { // 计算当前分片还能装多少个字节
 				int capacity = kcp->mss - old->len;
+				// capacity 是旧分片还剩的空间，extend 是这次能放进去的字节数，取两者较小的
 				int extend = (len < capacity)? len : capacity;
+				// 新建一个更大的分片，替换旧的
 				seg = ikcp_segment_new(kcp, old->len + extend);
 				assert(seg);
 				if (seg == NULL) {
 					return -2;
 				}
+				// 这里是新分配一块内存，把旧数据和新数据都拷进去，再释放旧的，而不是把旧分片原地扩大。分片的内存在创建时一次性分配定长（sizeof(IKCPSEG) + size），后面没有空间可以扩展，KCP 也只有 malloc 和 free 两个钩子，没有 realloc。
 				iqueue_add_tail(&seg->node, &kcp->snd_queue);
 				memcpy(seg->data, old->data, old->len);
 				if (buffer) {
@@ -518,6 +523,9 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 				sent = extend;
 			}
 		}
+
+		// 如果新数据都装到了当前分片下，就回去
+		// 看起来当前所谓的send函数仅仅只是将数据放在发送缓冲区中，实际发送依旧是靠flush
 		if (len <= 0) {
 			return sent;
 		}
@@ -1251,40 +1259,46 @@ void ikcp_flush(ikcpcb *kcp)
 	}
 
 	// flash remaining segments
+	// 判断是否还有残留的待发数据，进行发送
 	size = (int)(ptr - buffer);
 	if (size > 0) {
 		ikcp_output(kcp, buffer, size);
 	}
 
 	// update ssthresh
-	if (change) {
-		if (kcp->ccops && kcp->ccops->on_fast_retransmit) {
+	if (change) { // 发生过快速重传
+		if (kcp->ccops && kcp->ccops->on_fast_retransmit) { //这条会话有没有装外挂的拥塞控制算法？这个算法有没有提供“快速重传”这个回调？ 两个都为真，才把本轮的快速重传事件交给算法处理，否则走 KCP 内置的那套
 			kcp->ccops->on_fast_retransmit(kcp, (IUINT32)change, 
-					kcp->nsnd_buf, prior_cwnd);
+					kcp->nsnd_buf, prior_cwnd); // 将快速重传的信息交付给外部拥塞控制算法
 		}
-		else {
-			IUINT32 inflight = kcp->snd_nxt - kcp->snd_una;
+		else { // 如果没有外部拥塞控制算法，那么就启用内部拥塞控制算法
+			// 这五行是内置拥塞控制对“本轮发生了快速重传”的回应：把发送目标减半，并让之后的发送直接进入缓慢增长阶段。它只在没装外挂算法（或算法没实现 on_fast_retransmit）时执行。
+			IUINT32 inflight = kcp->snd_nxt - kcp->snd_una; // 在途分片数：已分配序号但还没被确认的分片个数，等于 snd_buf 的长度
+			// 这里把它设为在途数的一半，意思是“刚才同时发了这么多，结果丢了包，网络大概撑不住这个量”。整数除法向下取整，所以再兜一个下限 2。
 			kcp->ssthresh = inflight / 2;
 			if (kcp->ssthresh < IKCP_THRESH_MIN)
 				kcp->ssthresh = IKCP_THRESH_MIN;
-			kcp->cwnd = kcp->ssthresh + resent;
-			kcp->incr = kcp->cwnd * kcp->mss;
+			kcp->cwnd = kcp->ssthresh  + resent;// 新窗口比阈值略大一点。能走到这里说明快速重传确实触发了，所以 resent 的实际取值就是 fastresend
+			kcp->incr = kcp->cwnd * kcp->mss; // incr 是把 cwnd 换算成字节后的值，拥塞避免的增长公式按字节在它上面累加。窗口改小后必须同步它，否则下一个确认到来时，公式会发现字节数已经远超新窗口，窗口立刻弹回原值
 		}
 	}
-
-	if (lost) {
+	// 内置拥塞控制对“本轮有分片重传超时”的回应：把慢启动阈值设成本轮开始时窗口的一半，再把窗口直接降到 1。
+	if (lost) { // 结构和上面的快速重传分支相同：装了算法就交给 on_timeout，否则用大括号里的内置策略
 		if (kcp->ccops && kcp->ccops->on_timeout) {
 			kcp->ccops->on_timeout(kcp, prior_cwnd);
 		}
 		else {
+			// 以本轮 flush 开始时的窗口 prior_cwnd 为基准减半，作为之后增长的上限，最低保留 2。
 			kcp->ssthresh = prior_cwnd / 2;
 			if (kcp->ssthresh < IKCP_THRESH_MIN)
 				kcp->ssthresh = IKCP_THRESH_MIN;
+			// 窗口降到 1 个分片，incr 同步成 1 个分片的字节数
 			kcp->cwnd = 1;
 			kcp->incr = kcp->mss;
 		}
 	}
-
+	
+	// 保证窗口至少有1，否则会导致无法接收
 	if (kcp->cwnd < 1) {
 		kcp->cwnd = 1;
 		kcp->incr = kcp->mss;

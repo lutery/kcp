@@ -86,8 +86,8 @@ void test(int mode)
 	while (1) {
 		isleep(1);
 		current = iclock();
-		ikcp_update(kcp1, iclock());
-		ikcp_update(kcp2, iclock());
+		ikcp_update(kcp1, iclock()); // 刷新kcp1的缓冲
+		ikcp_update(kcp2, iclock()); // 刷新kcp2的缓冲区
 
 		// 每隔 20ms，kcp1发送数据
 		for (; current >= slap; slap += 20) {
