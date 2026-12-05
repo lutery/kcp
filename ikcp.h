@@ -281,7 +281,7 @@ struct IKCPSEG
 	IUINT32 ts; // 发送的时间
 	IUINT32 sn; // 待发送包的序列号
 	IUINT32 una;
-	IUINT32 len; // 这个应该表示数据包的长度
+	IUINT32 len; // 这个应该表示数据包的长度，字节数
 	IUINT32 resendts;
 	IUINT32 rto;
 	IUINT32 fastack;
@@ -321,7 +321,7 @@ struct IKCPOPS
 struct IKCPCB
 {
 	// mss 是单个 KCP 分片最多能装多少字节的应用数据
-	IUINT32 conv, mtu, mss, state; // mtu（默认 1400）是一次交给下层 UDP 发送的最大字节数超标的后果很实在：UDP 数据报超过路径 MTU 时，IP 层会把它切片（fragmentation），而 IP 切片没有独立重传能力——任何一片丢了，整个数据报作废。在本来就是不可靠的 UDP 上主动制造“一损俱损”，是大忌。所以 KCP 自己把每批数据掐在 mtu 以内，用 24 字节头 + 分片序号 + 重传机制，在应用层实现“不会碎的可靠包”。
+	IUINT32 conv, mtu, mss, state; // conv 会话编号用来标记这个包属于哪一条 KCP 会话，mtu（默认 1400）是一次交给下层 UDP 发送的最大字节数超标的后果很实在：UDP 数据报超过路径 MTU 时，IP 层会把它切片（fragmentation），而 IP 切片没有独立重传能力——任何一片丢了，整个数据报作废。在本来就是不可靠的 UDP 上主动制造“一损俱损”，是大忌。所以 KCP 自己把每批数据掐在 mtu 以内，用 24 字节头 + 分片序号 + 重传机制，在应用层实现“不会碎的可靠包”。
 	IUINT32 snd_una, snd_nxt, rcv_nxt; // rcv_nxt，连续接收包的数量，snd_nxt 下一个待分配的序号，snd_una 最老的未确认序号。两者之差正是“已发出但还没确认”的分片数， rcv_nxt 接收数据包的累积数
 	IUINT32 ts_recent, ts_lastack, ssthresh; // ssthresh 是慢启动阈值。
 	IINT32 rx_rttval, rx_srtt, rx_rto, rx_minrto; // nodelay 延迟的时间：rx_rto
@@ -344,12 +344,12 @@ struct IKCPCB
 	IUINT32 *acklist; // 是一个一维的 IUINT32 数组，里面交错存放着一条条 (sn, ts) 记录：
 	IUINT32 ackcount; // 待发送的ack确认包的数量
 	IUINT32 ackblock;
-	IUINT32 ackedlen;
+	IUINT32 ackedlen; // 存储被确认已经收到的字节数
 	void *user;
 	char *buffer; // 协议自己攒包用的大缓冲区
 	int fastresend;
 	int fastlimit;
-	int nocwnd, stream;
+	int nocwnd, stream; // stream：表示是否开启了流式传输
 	const struct IKCPOPS *ccops; // 拥塞控制方法，用来限制每次发送的字节数以及状态 todo 具体的实现
 	void *congest;
 	int logmask; // 日志开关标识，用来确认是否打印相关的日志

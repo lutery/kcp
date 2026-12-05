@@ -95,6 +95,7 @@ void test(int mode)
 			((IUINT32*)buffer)[1] = current;
 
 			// 发送上层协议包
+			// 这里主要是将要发送的数据放到缓冲区
 			ikcp_send(kcp1, buffer, 8);
 		}
 

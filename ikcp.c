@@ -33,7 +33,7 @@ const IUINT32 IKCP_CMD_WINS = 84;		// cmd: window size (tell)
 const IUINT32 IKCP_ASK_SEND = 1;		// need to send IKCP_CMD_WASK
 const IUINT32 IKCP_ASK_TELL = 2;		// need to send IKCP_CMD_WINS
 const IUINT32 IKCP_WND_SND = 32;
-const IUINT32 IKCP_WND_RCV = 128;       // must >= max fragment size
+const IUINT32 IKCP_WND_RCV = 128;       // must >= max fragment size 默认的接收窗口大小
 const IUINT32 IKCP_MTU_DEF = 1400;
 const IUINT32 IKCP_ACK_FAST	= 3;
 const IUINT32 IKCP_INTERVAL	= 100;
@@ -172,6 +172,7 @@ void ikcp_allocator(void* (*new_malloc)(size_t), void (*new_free)(void*))
 // allocate a new kcp segment
 static IKCPSEG* ikcp_segment_new(ikcpcb *kcp, int size)
 {
+	// 申请一个kcp分片，其中包括kcp结构体本身的字节数以及实际所需要的发送的字节数
 	return (IKCPSEG*)ikcp_malloc(sizeof(IKCPSEG) + size);
 }
 
@@ -531,41 +532,48 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 		}
 	}
 
-	if (len <= (int)kcp->mss) count = 1;
-	else count = (len + kcp->mss - 1) / kcp->mss;
+	if (len <= (int)kcp->mss) count = 1; // 如果要发送的字节数小于分片能够装载的字节数则设置分片数为1
+	else count = (len + kcp->mss - 1) / kcp->mss; // 否则则计算分片的数量
 
+	//  ikcp_send 的分片数上限检查：一条消息需要的分片数达到 128，就拒绝发送
 	if (count >= (int)IKCP_WND_RCV) {
+		// 如果开启了流模式并且sent大于0表示已经发了一部分数据了
+		// 则返回实际发送的字节数
 		if (kcp->stream != 0 && sent > 0) 
 			return sent;
-		return -2;
+		return -2;  // 返回-2，表示整个消息都被拒绝了
 	}
 
-	if (count == 0) count = 1;
+	if (count == 0) count = 1; // 至少为一个分片
 
-	// fragment
+	// fragment 处理每一个分片
 	for (i = 0; i < count; i++) {
+		// 按照实际所需要的字节数申请空间，这里谁短取谁的
 		int size = len > (int)kcp->mss ? (int)kcp->mss : len;
 		seg = ikcp_segment_new(kcp, size);
 		assert(seg);
 		if (seg == NULL) {
 			return -2;
 		}
+		// 拷贝一定字节的数据到分片中
 		if (buffer && len > 0) {
 			memcpy(seg->data, buffer, size);
 		}
-		seg->len = size;
+		seg->len = size; 
+		// kcp->stream == 0 表示没有开启流式传输，则需要设置
+		// 分片编号
 		seg->frg = (kcp->stream == 0)? (count - i - 1) : 0;
-		iqueue_init(&seg->node);
-		iqueue_add_tail(&seg->node, &kcp->snd_queue);
+		iqueue_init(&seg->node); // 初始化链表的指针
+		iqueue_add_tail(&seg->node, &kcp->snd_queue); // 将创建的分片放到队列中
 		kcp->nsnd_que++;
 		if (buffer) {
-			buffer += size;
+			buffer += size; // 移动发送数据缓冲区指针位置
 		}
-		len -= size;
-		sent += size;
+		len -= size; // 减去待发送字节数
+		sent += size; // 更新发送的字节数
 	}
 
-	return sent;
+	return sent; // 返回已经准备好要发送的数据字节数
 }
 
 
@@ -635,20 +643,27 @@ static void ikcp_parse_ack(ikcpcb *kcp, IUINT32 sn)
 	}
 }
 
+// ikcp_parse_una 用对方捎带来的累积确认号 una，把 snd_buf 里已经被对方确认收到的分片批量清掉：序号小于 una 的全删，碰到第一个不小于 una 的就停。
+// una 是对方的 rcv_nxt，意思是“对方按顺序收到的下一个序号”。换句话说，序号小于 una 的分片，对方都已经收到了。
 static void ikcp_parse_una(ikcpcb *kcp, IUINT32 una)
 {
 	struct IQUEUEHEAD *p, *next;
 	for (p = kcp->snd_buf.next; p != &kcp->snd_buf; p = next) {
 		IKCPSEG *seg = iqueue_entry(p, IKCPSEG, node);
-		next = p->next;
+		next = p->next; // 切换到下一个节点
+		// 如果对方发过来的确认包序号已经大于发送缓存区的对应节点的序号
+		// 那么就可以将这个节点的包序号清理掉
 		if (_itimediff(una, seg->sn) > 0) {
 			kcp->ackedlen += seg->len;
+			// 如果设置了外部调用，则通过调用的回调函数通知外部函数
 			if (kcp->ccops && kcp->ccops->on_pkt_acked) {
 				kcp->ccops->on_pkt_acked(kcp, seg->sn, seg->ts,
 						seg->len, -1, seg->xmit);
 			}
+			// 删除掉已经发送确认的包
 			iqueue_del(p);
 			ikcp_segment_delete(kcp, seg);
+			// 并删除待发送包的数量
 			kcp->nsnd_buf--;
 		}	else {
 			break;
@@ -813,6 +828,7 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		ikcp_log(kcp, IKCP_LOG_INPUT, "[RI] %d bytes", (int)size);
 	}
 
+	// 防御性编程，检测输入的缓冲数据是否正常
 	if (data == NULL || (int)size < (int)IKCP_OVERHEAD) return -1;
 
 	while (1) {
@@ -820,12 +836,16 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		IUINT16 wnd;
 		IUINT8 cmd, frg;
 		IKCPSEG *seg;
-
+		
+		// 如果接收的数据小于KCP本身的数据头的长度，那么
+		// 说明数据接收不完全，需要退出重新接收
 		if (size < (int)IKCP_OVERHEAD) break;
 
+		//从接收数据中提取conv
 		data = ikcp_decode32u(data, &conv);
 		if (conv != kcp->conv) return -1;
-
+		
+		// 以下类似，不断的从缓冲区提取数据
 		data = ikcp_decode8u(data, &cmd);
 		data = ikcp_decode8u(data, &frg);
 		data = ikcp_decode16u(data, &wnd);
@@ -833,16 +853,20 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		data = ikcp_decode32u(data, &sn);
 		data = ikcp_decode32u(data, &una);
 		data = ikcp_decode32u(data, &len);
-
+		
+		// 提取完成后减去kcp数据头的长度
 		size -= IKCP_OVERHEAD;
-
+		
+		// 判断是不是接收完成了
 		if ((long)size < (long)len || (int)len < 0) return -2;
 
 		if (cmd != IKCP_CMD_PUSH && cmd != IKCP_CMD_ACK &&
 			cmd != IKCP_CMD_WASK && cmd != IKCP_CMD_WINS) 
 			return -3;
-
+		
+		// 存储更新目前对方接收窗口的大小
 		kcp->rmt_wnd = wnd;
+		// 更新已经发送数据包
 		ikcp_parse_una(kcp, una);
 		ikcp_shrink_buf(kcp);
 
