@@ -580,63 +580,97 @@ int ikcp_send(ikcpcb *kcp, const char *buffer, int len)
 //---------------------------------------------------------------------
 // parse ack
 //---------------------------------------------------------------------
+/**
+ * @param rtt : 接收到ACK信号时比预期实际早多少
+ * 
+ * @brief kcp_update_ack 每收到一个 ACK 就做三件事：取一个往返时间样本，把它平滑进 rx_srtt 和 rx_rttval，再算出新的重传超时 rx_rto
+ */
 static void ikcp_update_ack(ikcpcb *kcp, IINT32 rtt)
 {
 	IINT32 rto = 0;
-	if (kcp->rx_srtt == 0) {
-		kcp->rx_srtt = rtt;
-		kcp->rx_rttval = rtt / 2;
-	}	else {
-		long delta = rtt - kcp->rx_srtt;
+	if (kcp->rx_srtt == 0) { // 首次计算往返时间
+		kcp->rx_srtt = rtt; // 将首次的时间直接保存起来
+		kcp->rx_rttval = rtt / 2; // 取一半作为抖动振幅波动值
+	}	else { // 如果已经有历史值了
+		long delta = rtt - kcp->rx_srtt; // 本次rtt和已经记录的值偏差时多少？
 		if (delta < 0) delta = -delta;
-		kcp->rx_rttval = (3 * kcp->rx_rttval + delta) / 4;
-		kcp->rx_srtt = (7 * kcp->rx_srtt + rtt) / 8;
-		if (kcp->rx_srtt < 1) kcp->rx_srtt = 1;
+		kcp->rx_rttval = (3 * kcp->rx_rttval + delta) / 4; // 新的波动值 = 旧值 / 4 * 3 + 新的偏差 / 4
+		kcp->rx_srtt = (7 * kcp->rx_srtt + rtt) / 8; // 新的往返时间 = 旧值 * 7 / 8 + 样本 / 8
+		if (kcp->rx_srtt < 1) kcp->rx_srtt = 1; // 如果计算出来的时间小于1，则取最小值1
 	}
+	// 下面来到计算超时重传的时间
+	// 平均往返时间，加上“4 倍抖动”和“一个刷新间隔”中较大的那个。抖动越大等得越久，这样不容易把慢一点的包误判成丢失。下限取 interval 是因为定时器只在每次 flush 时检查，至少要留一个检查周期。
 	rto = kcp->rx_srtt + _imax_(kcp->interval, 4 * kcp->rx_rttval);
+	// 夹在 rx_minrto 和 60000 之间。rx_minrto 默认是 100，开启 nodelay 后是 30
 	kcp->rx_rto = _ibound_(kcp->rx_minrto, rto, IKCP_RTO_MAX);
+	// 把原始样本交给外挂拥塞控制算法，没装就不做任何事
 	if (kcp->ccops && kcp->ccops->on_rtt) {
 		kcp->ccops->on_rtt(kcp, rtt);
 	}
 }
 
+/**
+ * snd_buf 的队头会变，但负责删除的两个函数都不更新 snd_una：
+
+	ikcp_parse_una 从队头批量删除序号小于 una 的分片。
+	ikcp_parse_ack 删除一个指定序号的分片，它可能在队头，也可能在中间。
+	所以 ikcp_input 在每次删除之后都调一次它（ikcp.c:871 和 878）。它只看一眼队头，自己不删除任何东西。
+ */
 static void ikcp_shrink_buf(ikcpcb *kcp)
 {
+	// snd_buf 应该是发送待确认的分片
 	struct IQUEUEHEAD *p = kcp->snd_buf.next;
-	if (p != &kcp->snd_buf) {
+	if (p != &kcp->snd_buf) { // send_buf next 节点不为空
 		IKCPSEG *seg = iqueue_entry(p, IKCPSEG, node);
-		kcp->snd_una = seg->sn;
+		kcp->snd_una = seg->sn; // 取队头的序号
 	}	else {
+		// 如果 snd_buf 为空，那么说明没有为确认的分片的
 		kcp->snd_una = kcp->snd_nxt;
 	}
+	// snd_una 是“最早的未确认序号”，而 snd_buf 里放的就是所有已发出但还没确认的分片，所以两者本来就应该相等。
 }
 
+/**
+ * @brief 处理的是单独确认：对方发来的 ACK 点名了一个序号 sn，这个函数就把 snd_buf 里序号正好等于 sn 的那一个分片删掉
+ * 
+ * @param kcp
+ * @param sn 要删除确认的sn序号
+ */
 static void ikcp_parse_ack(ikcpcb *kcp, IUINT32 sn)
 {
 	struct IQUEUEHEAD *p, *next;
 	IINT32 pkt_rtt;
 
+	// sn 小于 snd_una：这个分片早已被累积确认清掉了，这是迟到的重复 ACK，不用处理。
+	// sn 不小于 snd_nxt：这个序号我方从没发过，是无效或伪造的包
 	if (_itimediff(sn, kcp->snd_una) < 0 || _itimediff(sn, kcp->snd_nxt) >= 0)
 		return;
 
 	for (p = kcp->snd_buf.next; p != &kcp->snd_buf; p = next) {
 		IKCPSEG *seg = iqueue_entry(p, IKCPSEG, node);
 		next = p->next;
-		if (sn == seg->sn) {
-			kcp->ackedlen += seg->len;
+		if (sn == seg->sn) { // 找到对应sn序号的包
+			kcp->ackedlen += seg->len; // 
 			if (kcp->ccops && kcp->ccops->on_pkt_acked) {
 				pkt_rtt = -1;
-				if (_itimediff(kcp->current, seg->ts) >= 0) {
+				if (_itimediff(kcp->current, seg->ts) >= 0) { // 计算往返时间
 					pkt_rtt = _itimediff(kcp->current, seg->ts);
 				}
+
+				// 如果有外挂拥塞控制算法则将相关的信息传递出去
 				kcp->ccops->on_pkt_acked(kcp, seg->sn, seg->ts,
 						seg->len, pkt_rtt, seg->xmit);
 			}
+
+			// 删除对应的发送包
 			iqueue_del(p);
 			ikcp_segment_delete(kcp, seg);
 			kcp->nsnd_buf--;
 			break;
 		}
+
+		// 如果遍历到最后没有找到说明已经被曲儿呢过了，所以直接跳出循环
+		// 因为发送的包肯定是按照序号大小排列的
 		if (_itimediff(sn, seg->sn) < 0) {
 			break;
 		}
@@ -812,14 +846,14 @@ void ikcp_parse_data(ikcpcb *kcp, IKCPSEG *newseg)
 
 
 //---------------------------------------------------------------------
-// input data
+// input data 当前函数是处理接收到的数据
 //---------------------------------------------------------------------
 int ikcp_input(ikcpcb *kcp, const char *data, long size)
 {
 	IUINT32 prev_una = kcp->snd_una;
 	IUINT32 prev_nsnd_buf = kcp->nsnd_buf;
 	IUINT32 acked_segs, prior_in_flight;
-	IUINT32 maxack = 0, latest_ts = 0;
+	IUINT32 maxack = 0, latest_ts = 0; // maxack 接收打ack包的最大sn序号，latest_ts 接收到对应sn序号包的确认时间
 	int flag = 0;
 
 	kcp->ackedlen = 0;
@@ -868,31 +902,39 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		kcp->rmt_wnd = wnd;
 		// 更新已经发送数据包
 		ikcp_parse_una(kcp, una);
+		// 刷新未确认的序号
 		ikcp_shrink_buf(kcp);
 
 		if (cmd == IKCP_CMD_ACK) {
-			if (_itimediff(kcp->current, ts) >= 0) {
+			if (_itimediff(kcp->current, ts) >= 0) { // 比预期的时间更好接收到ACK信号
+				// 更新往返之间rtt以及相关的值
 				ikcp_update_ack(kcp, _itimediff(kcp->current, ts));
 			}
+			// 收到ack信号，将指定sn序号的包清理一下
 			ikcp_parse_ack(kcp, sn);
+			// 刷新未确认的最老序号
 			ikcp_shrink_buf(kcp);
-			if (flag == 0) {
+			if (flag == 0) { // 如果是首次接收到ack包
 				flag = 1;
 				maxack = sn;
 				latest_ts = ts;
-			}	else {
-				if (_itimediff(sn, maxack) > 0) {
+			}	else { // 如果不是首次接收到ack包
+				if (_itimediff(sn, maxack) > 0) { // 如果接收到包的序号大于已经接收包的最大序号
 				#ifndef IKCP_FASTACK_CONSERVE
 					maxack = sn;
 					latest_ts = ts;
 				#else
+					// 并切接收到的包往返时间大于最近一次记录的时间
 					if (_itimediff(ts, latest_ts) > 0) {
-						maxack = sn;
+						// 更新下相关的信息
+						maxack = sn; 
 						latest_ts = ts;
 					}
 				#endif
 				}
 			}
+
+			// 记录日志
 			if (ikcp_canlog(kcp, IKCP_LOG_IN_ACK)) {
 				ikcp_log(kcp, IKCP_LOG_IN_ACK, 
 					"input ack: sn=%lu rtt=%ld rto=%ld", (unsigned long)sn, 
@@ -900,11 +942,13 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 					(long)kcp->rx_rto);
 			}
 		}
-		else if (cmd == IKCP_CMD_PUSH) {
+		else if (cmd == IKCP_CMD_PUSH) { // 这条应该是有数据要来了
 			if (ikcp_canlog(kcp, IKCP_LOG_IN_DATA)) {
 				ikcp_log(kcp, IKCP_LOG_IN_DATA, 
 					"input psh: sn=%lu ts=%lu", (unsigned long)sn, (unsigned long)ts);
 			}
+
+			// 如果当前的接收窗口能够接收新的数据包
 			if (_itimediff(sn, kcp->rcv_nxt + kcp->rcv_wnd) < 0) {
 				ikcp_ack_push(kcp, sn, ts);
 				if (_itimediff(sn, kcp->rcv_nxt) >= 0) {
