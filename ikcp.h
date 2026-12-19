@@ -284,7 +284,7 @@ struct IKCPSEG
 	IUINT32 len; // 这个应该表示数据包的长度，字节数
 	IUINT32 resendts;
 	IUINT32 rto;
-	IUINT32 fastack;
+	IUINT32 fastack; // 标识数据包的跳过次数，即后面的包都确认了，你还没确认
 	IUINT32 xmit; // 0 → 1，表示已经被发送过了
 	char data[1];
 };
@@ -322,7 +322,7 @@ struct IKCPCB
 {
 	// mss 是单个 KCP 分片最多能装多少字节的应用数据
 	IUINT32 conv, mtu, mss, state; // conv 会话编号用来标记这个包属于哪一条 KCP 会话，mtu（默认 1400）是一次交给下层 UDP 发送的最大字节数超标的后果很实在：UDP 数据报超过路径 MTU 时，IP 层会把它切片（fragmentation），而 IP 切片没有独立重传能力——任何一片丢了，整个数据报作废。在本来就是不可靠的 UDP 上主动制造“一损俱损”，是大忌。所以 KCP 自己把每批数据掐在 mtu 以内，用 24 字节头 + 分片序号 + 重传机制，在应用层实现“不会碎的可靠包”。
-	IUINT32 snd_una, snd_nxt, rcv_nxt; // rcv_nxt，连续接收包的数量，snd_nxt 下一个待分配的序号，snd_una 最老的未确认序号。两者之差正是“已发出但还没确认”的分片数， rcv_nxt 接收数据包的累积数
+	IUINT32 snd_una, snd_nxt, rcv_nxt; // rcv_nxt，连续接收包的数量，snd_nxt 下一个待分配的序号，snd_una 最老的未发送的确认序号。两者之差正是“已发出但还没确认”的分片数， rcv_nxt 接收数据包的累积数
 	IUINT32 ts_recent, ts_lastack, ssthresh; // ssthresh 是慢启动阈值。
 	IINT32 rx_rttval, rx_srtt, rx_rto, rx_minrto; // nodelay 延迟的时间：rx_rto，rx_srtt 表示发送到确认的往返时间，rx_rttval 表示rtt的波动值，标识有多不稳定
 	IUINT32 snd_wnd, rcv_wnd, rmt_wnd, cwnd, probe; //snd_wnd 发送窗口大小，rcv_wnd 接收窗口大小, rmt_wnd 对方接收窗口余量，cwnd拥塞控制窗口大小
@@ -333,9 +333,9 @@ struct IKCPCB
 	IUINT32 ts_probe, probe_wait; // ts_probe 下次探测的绝对时刻，probe_wait 下次探测的间隔（也是退避变量）
 	IUINT32 dead_link, incr;
 	struct IQUEUEHEAD snd_queue; // 待发送队列，只有数据，无序号，不重传
-	struct IQUEUEHEAD rcv_queue;
+	struct IQUEUEHEAD rcv_queue; // 对应 rcv_buf 连续的、顺序正确的分片
 	struct IQUEUEHEAD snd_buf; // 放的就是所有已发出但还没确认的分片
-	struct IQUEUEHEAD rcv_buf;
+	struct IQUEUEHEAD rcv_buf; // 存储接收到的数据包，但顺序不对的分片，比如 5 还没到，6、7 先到了。按序号从小到大排列
 	/*
 	下标:      0      1      2      3      4      5     ...
 	内容:   [ sn0 , ts0 , sn1 , ts1 , sn2 , ts2 , ... ]

@@ -705,17 +705,28 @@ static void ikcp_parse_una(ikcpcb *kcp, IUINT32 una)
 	}
 }
 
+// 给 snd_buf 里所有序号小于 sn 的未确认分片的 fastack 计数加 1，也就是记下“它们又被后续的确认跳过了一次”。
+// sn 接收到的ack信号中最大的sn序列号，ts表示接收到的确认包中最大的发送时间戳
 static void ikcp_parse_fastack(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 {
 	struct IQUEUEHEAD *p, *next;
 
+	// 如果当前接收到的sn号码小于最老未发送的确认序列号（标识已经确认过了）
+	// 或者序号大于下一个待发送的序列号（说明还没轮到）
+	// 则直接返回
 	if (_itimediff(sn, kcp->snd_una) < 0 || _itimediff(sn, kcp->snd_nxt) >= 0)
 		return;
-
+	
+	// 遍历待发送的数据的缓冲区
+	// p != &kcp->snd_buf： 看起来是一个循环队列，会遍历回头指针
 	for (p = kcp->snd_buf.next; p != &kcp->snd_buf; p = next) {
+		// 从p中提取node成员，类型为IKCPSEG
 		IKCPSEG *seg = iqueue_entry(p, IKCPSEG, node);
-		next = p->next;
+		next = p->next; // 更新next指针
 		if (_itimediff(sn, seg->sn) < 0) {
+			// sn 小于seg->sn，表示，都已经处理完毕了，可以退出了
+			// 因为传入的sn时代表当前接收缓冲区最大接收的序列包序号
+			// 都小于了说明已经处理完毕
 			break;
 		}
 		else if (sn != seg->sn) {
@@ -731,20 +742,22 @@ static void ikcp_parse_fastack(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 
 
 //---------------------------------------------------------------------
-// ack append
+// ack append 收到对方一个数据分片，就存下它的序号 sn 和时间戳 ts，等 flush 时再一起发出去,也就是接收确认ack包发送
 //---------------------------------------------------------------------
 static void ikcp_ack_push(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 {
-	IUINT32 newsize = kcp->ackcount + 1;
+	IUINT32 newsize = kcp->ackcount + 1; // 如果要加入一个新的ack包那么最新的缓冲区要多大
 	IUINT32 *ptr;
-
+	
+	// 如果ACK包的缓冲区长度不够，则申请新的缓冲区
 	if (newsize > kcp->ackblock) {
 		IUINT32 *acklist;
 		IUINT32 newblock;
 
-		for (newblock = 8; newblock < newsize; newblock <<= 1);
-		acklist = (IUINT32*)ikcp_malloc(newblock * sizeof(IUINT32) * 2);
-
+		for (newblock = 8; newblock < newsize; newblock <<= 1); // 看起来这边申请新的缓冲区是*2倍的方式上涨
+		acklist = (IUINT32*)ikcp_malloc(newblock * sizeof(IUINT32) * 2); // 申请新的缓冲区，这里以及上面之所以要乘以2是因为要同时存储sn包序列号以及这个包发送的时间戳
+		
+		// 防御性编程，申请失败
 		if (acklist == NULL) {
 			assert(acklist != NULL);
 			abort();
@@ -752,17 +765,21 @@ static void ikcp_ack_push(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 
 		if (kcp->acklist != NULL) {
 			IUINT32 x;
+			// 将旧缓冲区的数据拷贝到新缓冲区
 			for (x = 0; x < kcp->ackcount; x++) {
 				acklist[x * 2 + 0] = kcp->acklist[x * 2 + 0];
 				acklist[x * 2 + 1] = kcp->acklist[x * 2 + 1];
 			}
+			// 释放旧空间
 			ikcp_free(kcp->acklist);
 		}
-
+		
+		// 记录新的缓冲区位置以及缓冲区长度
 		kcp->acklist = acklist;
 		kcp->ackblock = newblock;
 	}
 
+	// 取出最新空闲的地址空间，放置最新的ack包信息
 	ptr = &kcp->acklist[kcp->ackcount * 2];
 	ptr[0] = sn;
 	ptr[1] = ts;
@@ -780,37 +797,49 @@ static void ikcp_ack_get(const ikcpcb *kcp, int p, IUINT32 *sn, IUINT32 *ts)
 
 
 //---------------------------------------------------------------------
-// parse data
+// parse data 这里应该是处理接收到的包，先放到非正式接收缓冲区，然后按顺序禁止空洞的方式放到正式接收缓冲区
 //---------------------------------------------------------------------
 void ikcp_parse_data(ikcpcb *kcp, IKCPSEG *newseg)
 {
 	struct IQUEUEHEAD *p, *prev;
 	IUINT32 sn = newseg->sn;
-	int repeat = 0;
+	int repeat = 0; // 序列号是否已经处理过了
 	
+	// 如果sn序号大于rcv_nxt+rcv_wnd，说明接收缓冲区不够接收数据
+	// 或者sn小于rcv_nxt说明已经被处理过了
+	// 那么丢弃当前的数据包newseg
 	if (_itimediff(sn, kcp->rcv_nxt + kcp->rcv_wnd) >= 0 ||
 		_itimediff(sn, kcp->rcv_nxt) < 0) {
 		ikcp_segment_delete(kcp, newseg);
 		return;
 	}
 
+
 	for (p = kcp->rcv_buf.prev; p != &kcp->rcv_buf; p = prev) {
+		// 遍历接收缓冲区每一个数据包
 		IKCPSEG *seg = iqueue_entry(p, IKCPSEG, node);
 		prev = p->prev;
+
+		// 如果序列号等于当前的序列号，说明已经处理过了
 		if (seg->sn == sn) {
 			repeat = 1;
 			break;
 		}
+
+		// 序列号大于当前遍历的序列包，说明无需继续遍历了，因为缓冲区是按照sn序列号排序的
+		// 如果找到sn大于遍历到的缓冲区位置，说明找到了合适的放置位置
 		if (_itimediff(sn, seg->sn) > 0) {
 			break;
 		}
 	}
 
-	if (repeat == 0) {
-		iqueue_init(&newseg->node);
-		iqueue_add(&newseg->node, p);
-		kcp->nrcv_buf++;
+	if (repeat == 0) { 
+		// 如果repeat等于0，说明缓冲区没有该数据包，可以放入到接收缓冲区
+		iqueue_init(&newseg->node); // 初始化一个节点
+		iqueue_add(&newseg->node, p); // 添加到缓冲区
+		kcp->nrcv_buf++; // 更新接收缓冲区的包数量
 	}	else {
+		// 说明已经接收到了，就删除掉重复的缓冲区，说明该数据包时重复发送接收到的
 		ikcp_segment_delete(kcp, newseg);
 	}
 
@@ -820,15 +849,21 @@ void ikcp_parse_data(ikcpcb *kcp, IKCPSEG *newseg)
 #endif
 
 	// move available data from rcv_buf -> rcv_queue
+	// 循环把 rcv_buf 里已经能按顺序交出去的分片搬到 rcv_queue，是接收方“乱序到达”变成“按序交付”的关键一步
+	// 
 	while (! iqueue_is_empty(&kcp->rcv_buf)) {
+		// 从接收缓冲区中每一个next节点提取node成员，类型为 ICKPSEG
 		IKCPSEG *seg = iqueue_entry(kcp->rcv_buf.next, IKCPSEG, node);
+		// 如果当前遍历的节点sn号码等于kcp目前最新接收到的包的序列号（说明前面的包都收到并放到正式接收缓冲区的队列中）并且正式接收队列的序号小于接收缓冲区的大小（说明可以接收）
 		if (seg->sn == kcp->rcv_nxt && kcp->nrcv_que < kcp->rcv_wnd) {
-			iqueue_del(&seg->node);
-			kcp->nrcv_buf--;
+			iqueue_del(&seg->node); // 从乱序接收缓冲区删除
+			kcp->nrcv_buf--; // 更新乱序接收缓冲区的包数量
+			// 加入到正式接收缓冲区中
 			iqueue_add_tail(&seg->node, &kcp->rcv_queue);
 			kcp->nrcv_que++;
 			kcp->rcv_nxt++;
 		}	else {
+			// 否则跳出，因为安按顺序接收排列的缓冲区禁止空洞
 			break;
 		}
 	}
@@ -950,8 +985,9 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 
 			// 如果当前的接收窗口能够接收新的数据包
 			if (_itimediff(sn, kcp->rcv_nxt + kcp->rcv_wnd) < 0) {
-				ikcp_ack_push(kcp, sn, ts);
-				if (_itimediff(sn, kcp->rcv_nxt) >= 0) {
+				ikcp_ack_push(kcp, sn, ts); // 先将接收确认ack放到发送缓冲区，然后再处理接收到的数据
+				if (_itimediff(sn, kcp->rcv_nxt) >= 0) { // 这里就是简单的判断当前的sn序列号的包是否已经处理过了，tcp时序列流
+					// 构建一个空间处理接收到的包
 					seg = ikcp_segment_new(kcp, len);
 					seg->conv = conv;
 					seg->cmd = cmd;
@@ -961,7 +997,8 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 					seg->sn = sn;
 					seg->una = una;
 					seg->len = len;
-
+					
+					// 这里表示如果这个包携带数据，则数据也一起考呗寄来
 					if (len > 0) {
 						memcpy(seg->data, data, len);
 					}
@@ -973,6 +1010,7 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		else if (cmd == IKCP_CMD_WASK) {
 			// ready to send back IKCP_CMD_WINS in ikcp_flush
 			// tell remote my window size
+			// 设置标识位，说明要更新
 			kcp->probe |= IKCP_ASK_TELL;
 			if (ikcp_canlog(kcp, IKCP_LOG_IN_PROBE)) {
 				ikcp_log(kcp, IKCP_LOG_IN_PROBE, "input probe");
@@ -989,11 +1027,12 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 			return -3;
 		}
 
-		data += len;
-		size -= len;
+		data += len; // 根据处理的数据长度，将指针更新到对应的位置
+		size -= len; // 更新待处理的数据长度
 	}
 
 	if (flag != 0) {
+		// 标识至少能处理过一次ACK信号
 		ikcp_parse_fastack(kcp, maxack, latest_ts);
 	}
 
