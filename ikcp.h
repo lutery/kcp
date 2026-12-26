@@ -322,13 +322,13 @@ struct IKCPCB
 {
 	// mss 是单个 KCP 分片最多能装多少字节的应用数据
 	IUINT32 conv, mtu, mss, state; // conv 会话编号用来标记这个包属于哪一条 KCP 会话，mtu（默认 1400）是一次交给下层 UDP 发送的最大字节数超标的后果很实在：UDP 数据报超过路径 MTU 时，IP 层会把它切片（fragmentation），而 IP 切片没有独立重传能力——任何一片丢了，整个数据报作废。在本来就是不可靠的 UDP 上主动制造“一损俱损”，是大忌。所以 KCP 自己把每批数据掐在 mtu 以内，用 24 字节头 + 分片序号 + 重传机制，在应用层实现“不会碎的可靠包”。
-	IUINT32 snd_una, snd_nxt, rcv_nxt; // rcv_nxt，连续接收包的数量，snd_nxt 下一个待分配的序号，snd_una 最老的未发送的确认序号。两者之差正是“已发出但还没确认”的分片数， rcv_nxt 接收数据包的累积数
+	IUINT32 snd_una, snd_nxt, rcv_nxt; // rcv_nxt，连续接收包的数量，snd_nxt 下一个待分配的序号，snd_una 最老的未发送的确认序号/最早没被对方确认的序号。两者之差正是“已发出但还没确认”的分片数， rcv_nxt 接收数据包的累积数
 	IUINT32 ts_recent, ts_lastack, ssthresh; // ssthresh 是慢启动阈值。
 	IINT32 rx_rttval, rx_srtt, rx_rto, rx_minrto; // nodelay 延迟的时间：rx_rto，rx_srtt 表示发送到确认的往返时间，rx_rttval 表示rtt的波动值，标识有多不稳定
 	IUINT32 snd_wnd, rcv_wnd, rmt_wnd, cwnd, probe; //snd_wnd 发送窗口大小，rcv_wnd 接收窗口大小, rmt_wnd 对方接收窗口余量，cwnd拥塞控制窗口大小
 	IUINT32 current, interval, ts_flush, xmit; // current 疑似当前时刻，用于判断每个包之间的时间顺序
 	IUINT32 nrcv_buf, nsnd_buf; // nrcv_buf 接收缓存区的成员数量，nsnd_buf发送缓冲区的成员数量
-	IUINT32 nrcv_que, nsnd_que; // nrcv_que 接收队列，nsnd_que待发送队列成员数量
+	IUINT32 nrcv_que, nsnd_que; // nrcv_que 接收队列的数量，nsnd_que待发送队列成员数量
 	IUINT32 nodelay, updated; // nodelay 是否不延迟，非0表示不延迟，0表示延迟
 	IUINT32 ts_probe, probe_wait; // ts_probe 下次探测的绝对时刻，probe_wait 下次探测的间隔（也是退避变量）
 	IUINT32 dead_link, incr;

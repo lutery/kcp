@@ -117,10 +117,12 @@ void test(int mode)
 
 		// kcp2接收到任何包都返回回去
 		while (1) {
+			// 正式接收数据包到顺序缓冲区
+			// hr表示接收数据包的长度
 			hr = ikcp_recv(kcp2, buffer, 10);
 			// 没有收到包就退出
 			if (hr < 0) break;
-			// 如果收到包就回射
+			// 如果收到包就回射，接收啥就发送啥，因为时测试代码
 			ikcp_send(kcp2, buffer, hr);
 		}
 

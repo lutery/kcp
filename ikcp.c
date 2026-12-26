@@ -372,11 +372,12 @@ void ikcp_setoutput(ikcpcb *kcp, int (*output)(const char *buf, int len,
 
 //---------------------------------------------------------------------
 // upper-level recv: returns size, or a negative value for EAGAIN
+// 这里的len时啥？ 果然是缓冲区长度
 //---------------------------------------------------------------------
 int ikcp_recv(ikcpcb *kcp, char *buffer, int len)
 {
 	struct IQUEUEHEAD *p;
-	int ispeek = (len < 0)? 1 : 0;
+	int ispeek = (len < 0)? 1 : 0; // 如果传入的len为负数，则表示进入 只有不是“只看不取”模式时才执行，不清理接收队列中的数据，peek 模式的用处是“先看看这条消息是什么，再决定怎么处理”，看完之后数据还在
 	int peeksize;
 	int recover = 0;
 	IKCPSEG *seg;
@@ -387,28 +388,35 @@ int ikcp_recv(ikcpcb *kcp, char *buffer, int len)
 
 	if (len < 0) len = -len;
 
+	// 获取接收到的数据中第一个分片的数据长度
 	peeksize = ikcp_peeksize(kcp);
 
+	// 小于0说明还没有完整的消息
 	if (peeksize < 0) 
 		return -2;
 
+	// 大于len说明缓冲区的长度不足以接收新的分片长度，返回-3，要求增加缓冲区
 	if (peeksize > len) 
 		return -3;
 
+	// 如果接收包的数量已经超过了接收窗口的大小，可能是要重新调整接收窗口的大小
 	if (kcp->nrcv_que >= kcp->rcv_wnd)
-		recover = 1;
+		recover = 1; // 设置标识为1
 
 	// merge fragment
 	for (len = 0, p = kcp->rcv_queue.next; p != &kcp->rcv_queue; ) {
-		int fragment;
+		// 遍历接收到的分片
+		int fragment; // 统计接收分片的序号
 		seg = iqueue_entry(p, IKCPSEG, node);
-		p = p->next;
-
+		p = p->next; // 更新指针到下一个包
+		
+		// 将数据从 buffer 拷贝到 seg->data,
 		if (buffer) {
 			memcpy(buffer, seg->data, seg->len);
-			buffer += seg->len;
+			buffer += seg->len; // 更新缓冲区指针的位置
 		}
 
+		// 这个大概是累积接收数据的多少
 		len += seg->len;
 		fragment = seg->frg;
 
@@ -417,11 +425,13 @@ int ikcp_recv(ikcpcb *kcp, char *buffer, int len)
 		}
 
 		if (ispeek == 0) {
+			// 刚读走的分片从接收队列里真正删掉
 			iqueue_del(&seg->node);
 			ikcp_segment_delete(kcp, seg);
 			kcp->nrcv_que--;
 		}
 
+		// 如果分片的序号等于0表示分片接收完毕了，退出循环
 		if (fragment == 0) 
 			break;
 	}
@@ -429,6 +439,7 @@ int ikcp_recv(ikcpcb *kcp, char *buffer, int len)
 	assert(len == peeksize);
 
 	// move available data from rcv_buf -> rcv_queue
+	// 将数据从 rcv_buf 迁移到 连续按顺序存放的 rcv_queue
 	while (! iqueue_is_empty(&kcp->rcv_buf)) {
 		seg = iqueue_entry(kcp->rcv_buf.next, IKCPSEG, node);
 		if (seg->sn == kcp->rcv_nxt && kcp->nrcv_que < kcp->rcv_wnd) {
@@ -443,9 +454,12 @@ int ikcp_recv(ikcpcb *kcp, char *buffer, int len)
 	}
 
 	// fast recover
+	// 通过上述的操作，说明接收队列空了，可以继续发包了
+	// recover 表示之前接收队列是满的无法接受数据
 	if (kcp->nrcv_que < kcp->rcv_wnd && recover) {
 		// ready to send back IKCP_CMD_WINS in ikcp_flush
 		// tell remote my window size
+		// 设置这个标识为，到时候在发送数据包时携带接受窗口空余消息
 		kcp->probe |= IKCP_ASK_TELL;
 	}
 
@@ -454,7 +468,13 @@ int ikcp_recv(ikcpcb *kcp, char *buffer, int len)
 
 
 //---------------------------------------------------------------------
-// peek data size
+// peek data size 返回接收队列里第一条完整消息的字节数，只看不取。应用层用它决定该给 ikcp_recv 传多大的缓冲区。
+// 先明确 frg 的含义
+// 消息模式下，一条消息被切成几片，每片的 frg 是“这片之后还有几片”，倒数着数：
+
+// 一条消息	各片的 frg
+// 只有一片	0
+// 切成三片	2、1、0
 //---------------------------------------------------------------------
 int ikcp_peeksize(const ikcpcb *kcp)
 {
@@ -464,19 +484,24 @@ int ikcp_peeksize(const ikcpcb *kcp)
 
 	assert(kcp);
 
+	// 队列是空的
 	if (iqueue_is_empty(&kcp->rcv_queue)) return -1;
-
+	
+	// 第一片就是最后一片
 	seg = iqueue_entry(kcp->rcv_queue.next, IKCPSEG, node);
 	if (seg->frg == 0) return seg->len;
 
+	// 分片还没到齐，数量小于第一个分片的序号，说明还没接收完毕，返回-1
 	if (kcp->nrcv_que < seg->frg + 1) return -1;
-
+	
+	// 不断的从分片中取出分片的数据长度，然后累积到length中
 	for (p = kcp->rcv_queue.next; p != &kcp->rcv_queue; p = p->next) {
 		seg = iqueue_entry(p, IKCPSEG, node);
 		length += seg->len;
 		if (seg->frg == 0) break;
 	}
 
+	// 返回接收的一个完整消息的长度
 	return length;
 }
 
@@ -1036,30 +1061,35 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		ikcp_parse_fastack(kcp, maxack, latest_ts);
 	}
 
+	// 这次处理对方的包之后，对方连续确认了我们发出的一部分数据，而且数量有前进
+	// 可以试着把发送窗口放大一点
 	if (_itimediff(kcp->snd_una, prev_una) > 0) {
-		acked_segs = kcp->snd_una - prev_una;
-		prior_in_flight = prev_nsnd_buf;
-		if (kcp->ccops && kcp->ccops->on_ack) {
+		acked_segs = kcp->snd_una - prev_una; // 两者相减确认要发送的ack包数
+		prior_in_flight = prev_nsnd_buf; // 获取对应prev_una发送缓冲区 时的发送缓冲区的成员数
+		if (kcp->ccops && kcp->ccops->on_ack) { // 如果外部有设置监听则发送给外挂的拥塞算法处理
 			kcp->ccops->on_ack(kcp, acked_segs, kcp->ackedlen, 
 					prior_in_flight);
 		}
 		else {
-			if (kcp->cwnd < kcp->rmt_wnd) {
-				IUINT32 mss = kcp->mss;
-				if (kcp->cwnd < kcp->ssthresh) {
-					kcp->cwnd++;
-					kcp->incr += mss;
-				}	else {
-					if (kcp->incr < mss) kcp->incr = mss;
-					kcp->incr += (mss * mss) / kcp->incr + (mss / 16);
-					if ((kcp->cwnd + 1) * mss <= kcp->incr) {
+			// 否则就用内置的拥塞算法处理
+			if (kcp->cwnd < kcp->rmt_wnd) { // 对方的接收窗口余量大于你的接收窗口，可以尝试继续往上加
+				IUINT32 mss = kcp->mss; 
+				if (kcp->cwnd < kcp->ssthresh) { // 慢慢的尝试增加拥塞窗口的阈值
+					kcp->cwnd++; // 仅+1
+					kcp->incr += mss; // 仅加mss
+				}	else { // 如果拥塞窗口的大小大于慢启动阈值
+					if (kcp->incr < mss) kcp->incr = mss; // 累加器至少要有一个分片那么大。一方面是兜底，防止除数为 0，另一方面防止累加器太小导致后面加得太猛。
+					kcp->incr += (mss * mss) / kcp->incr + (mss / 16); // 窗口越大，incr 越大，这个量越小。窗口大，每次确认给它涨的份额就小，这就是“避免太快加”的核心。mss / 16：一个很小的固定量。只靠前一项的话，窗口很大时涨得极慢甚至原地不动，加一点固定量保证它一直在前进。
+					if ((kcp->cwnd + 1) * mss <= kcp->incr) { // 攒的字节数够到下一个分片了。
 					#if 1
-						kcp->cwnd = (kcp->incr + mss - 1) / ((mss > 0)? mss : 1);
+						kcp->cwnd = (kcp->incr + mss - 1) / ((mss > 0)? mss : 1); // 把字节数折算回分片数，向上取整。incr 不归零，剩下的零头留在累加器里继续攒。
 					#else
 						kcp->cwnd++;
 					#endif
 					}
 				}
+
+				// 不能超过指定的最大接收窗口大小
 				if (kcp->cwnd > kcp->rmt_wnd) {
 					kcp->cwnd = kcp->rmt_wnd;
 					kcp->incr = kcp->rmt_wnd * mss;
